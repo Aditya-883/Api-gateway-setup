@@ -1,0 +1,83 @@
+server:
+  port: 8090
+
+spring:
+  application:
+    name: api-gateway
+  data:
+    redis:
+      host: ${REDIS_HOST:redis}
+      port: ${REDIS_PORT:6379}
+  cloud:
+    gateway:
+      default-filters:
+        - DedupeResponseHeader=Access-Control-Allow-Origin Access-Control-Allow-Credentials, RETAIN_UNIQUE
+      routes:
+        - id: liferay-headless
+          uri: ${LIFERAY_BASE_URL}
+          predicates:
+            - Path=/o/c/**, /o/headless-delivery/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 20
+                redis-rate-limiter.burstCapacity: 40
+                key-resolver: "#{@userOrIpKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: liferayCB
+                fallbackUri: forward:/fallback/liferay
+
+        - id: spring-boot-auth-refresh
+          uri: ${SPRING_BOOT_BASE_URL}
+          predicates:
+            - Path=${SPRING_AUTH_REFRESH_PATH:/api/spend-insights/auth/refresh}
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 2
+                redis-rate-limiter.burstCapacity: 5
+                key-resolver: "#{@userOrIpKeyResolver}"
+
+        - id: spring-boot-api
+          uri: ${SPRING_BOOT_BASE_URL}
+          predicates:
+            - Path=/api/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 20
+                redis-rate-limiter.burstCapacity: 40
+                key-resolver: "#{@userOrIpKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: springBootCB
+                fallbackUri: forward:/fallback/spring
+
+gateway:
+  security:
+    keycloak-jwk-set-uri: ${KEYCLOAK_JWK_SET_URI}
+    keycloak-expected-issuer: ${KEYCLOAK_EXPECTED_ISSUER}
+    keycloak-allowed-clients: ${KEYCLOAK_ALLOWED_CLIENTS:react-app-1}
+    keycloak-expected-audience: ${KEYCLOAK_EXPECTED_AUDIENCE:}
+    spring-auth-token-path: ${SPRING_AUTH_TOKEN_PATH:/api/spend-insights/auth/token}
+    spring-auth-refresh-path: ${SPRING_AUTH_REFRESH_PATH:/api/spend-insights/auth/refresh}
+    spring-jwt-mode: ${SPRING_JWT_MODE:HS256}
+    spring-jwt-secret: ${SPRING_JWT_SECRET}
+    spring-jwt-jwks-uri: ${SPRING_JWT_JWKS_URI:}
+    shared-secret: ${GATEWAY_SHARED_SECRET}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+
+resilience4j:
+  timelimiter:
+    configs:
+      default:
+        timeoutDuration: 8s
