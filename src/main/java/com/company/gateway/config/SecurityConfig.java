@@ -49,7 +49,7 @@ public class SecurityConfig {
         ReactiveAuthenticationManagerResolver<ServerWebExchange> resolver = exchange -> {
             String path = exchange.getRequest().getPath().value();
             // Liferay routes & Spring Boot initial token-exchange require a Keycloak JWT
-            if (path.startsWith("/o/") || path.equals(props.getSpringAuthTokenPath())) {
+            if (path.equals(props.getSpringAuthTokenPath())) {
                 return Mono.just(keycloakManager);
             }
             // All other /api/** routes require Spring Boot's 30-min auth_token
@@ -63,7 +63,7 @@ public class SecurityConfig {
                         .pathMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .pathMatchers("/actuator/health", "/actuator/info", "/fallback/**").permitAll()
                         .pathMatchers(props.getSpringAuthRefreshPath()).permitAll()
-                        .pathMatchers("/o/c/**", "/o/headless-delivery/**", "/api/**").authenticated()
+                        .pathMatchers("/api/**").authenticated()
                         .anyExchange().denyAll()
                 )
                 .oauth2ResourceServer(oauth2 -> oauth2.authenticationManagerResolver(resolver))

@@ -13,21 +13,6 @@ spring:
       default-filters:
         - DedupeResponseHeader=Access-Control-Allow-Origin Access-Control-Allow-Credentials, RETAIN_UNIQUE
       routes:
-        - id: liferay-headless
-          uri: ${LIFERAY_BASE_URL}
-          predicates:
-            - Path=/o/c/**, /o/headless-delivery/**
-          filters:
-            - name: RequestRateLimiter
-              args:
-                redis-rate-limiter.replenishRate: 20
-                redis-rate-limiter.burstCapacity: 40
-                key-resolver: "#{@userOrIpKeyResolver}"
-            - name: CircuitBreaker
-              args:
-                name: liferayCB
-                fallbackUri: forward:/fallback/liferay
-
         - id: spring-boot-auth-refresh
           uri: ${SPRING_BOOT_BASE_URL}
           predicates:
@@ -62,8 +47,8 @@ gateway:
     keycloak-expected-audience: ${KEYCLOAK_EXPECTED_AUDIENCE:}
     spring-auth-token-path: ${SPRING_AUTH_TOKEN_PATH:/api/spend-insights/auth/token}
     spring-auth-refresh-path: ${SPRING_AUTH_REFRESH_PATH:/api/spend-insights/auth/refresh}
-    spring-jwt-mode: ${SPRING_JWT_MODE:HS256}
-    spring-jwt-secret: ${SPRING_JWT_SECRET}
+    spring-jwt-mode: ${SPRING_JWT_MODE:JWKS}
+    spring-jwt-secret: ${SPRING_JWT_SECRET:}
     spring-jwt-jwks-uri: ${SPRING_JWT_JWKS_URI:}
     shared-secret: ${GATEWAY_SHARED_SECRET}
 

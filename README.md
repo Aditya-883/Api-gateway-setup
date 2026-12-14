@@ -1,153 +1,206 @@
-# API Gateway (`api-gateway`)
+# Spring Cloud API Gateway (`api-gateway`)
 
-Dockerized **Spring Cloud Gateway (Java 21) + Redis** acting as the single API entry point between React frontends and backend services (**Liferay DXP** and **Spring Boot**).
+Dockerized **Spring Cloud Gateway** (Java 21, Spring Boot `3.4.3`, Spring Cloud `2024.0.0`) paired with **Redis `7-alpine`** on port `8090`. It acts as the security, rate-limiting, CORS, and resilience perimeter for all **Spring Boot business APIs (`/api/**`)**.
 
-No local Java or Maven installation is required—everything builds and runs inside Docker.
+> **Scope Boundary:** This gateway routes **Spring Boot `/api/**` traffic only**. Liferay Portal and Headless APIs are served directly via `https://liferay.react.local.com` (`nginx-edge` + Liferay OAuth2 PKCE) and are intentionally excluded here.
 
-## Architecture & Core Features
+---
 
-- **Deny-by-Default Prefix Routing (Zero Path Stripping):**
-  - `/o/c/**`, `/o/headless-delivery/**` → **Liferay** (`LIFERAY_BASE_URL`)
-  - `/api/**` → **Spring Boot** (`SPRING_BOOT_BASE_URL`)
-  - All other paths (e.g., `/o/api`, `/o/oauth2/**`, `/swagger-ui/**`, `/v3/api-docs/**`) are blocked at the gateway.
-- **Dual-Validator JWT Security (`SecurityConfig.java`):**
-  - **Keycloak JWKS (cached in RAM, ~0.5 ms):** Validates `RS256` signature, `exp`, `iss`, `azp` (`react-app-1`), and optional `aud` on all Liferay routes (`/o/**`) and Spring Boot's initial token-exchange endpoint (`/api/spend-insights/auth/token`).
-  - **Spring Boot Token Validator:** Validates Spring Boot's 30-minute `auth_token` (`RS256` JWKS by default, or `HS256` shared secret) on all other `/api/**` routes.
-  - **Refresh Endpoint Bypass:** `/api/spend-insights/auth/refresh` bypasses expired access-token validation and applies a strict Redis rate limit (`2 req/s`, burst `5`).
-- **Redis Token Bucket Rate Limiting:** Shared reactive rate limiter (`redis:7-alpine`) keyed by authenticated JWT `sub` (or client IP on unauthenticated routes).
-- **Resilience4j Circuit Breaker:** Returns clean JSON `503` fallbacks (`/fallback/liferay`, `/fallback/spring`) if an upstream service times out (>8s) or goes down.
-- **Observability & Zero-Trust Headers (`CorrelationAndGatewaySecretFilter.java`):**
-  - Global CORS (`https://app.react.local.com`, `http://localhost:5173`) with `DedupeResponseHeader` to prevent duplicate CORS header errors.
-  - `X-Correlation-Id` generated/forwarded on every request and echoed in responses, with `[correlationId] METHOD /path (user=...) -> STATUS (latency ms)` logged to `stdout`.
-  - `X-Gateway-Secret` and `X-User-Id` stripped from external callers and injected by the gateway from verified configuration and JWT `sub` before forwarding upstream.
+## Architecture & Request Flow
+
+```text
+React App (https://app.react.local.com)
+   │
+   ├── 1. POST /api/spend-insights/auth/token   (Authorization: Bearer <Keycloak RS256 JWT>)
+   │       └─ Gateway validates Keycloak JWT in RAM (cached JWKS: sig, exp, iss, azp)
+   │       └─ Strips spoofed headers, injects X-Gateway-Secret + X-User-Id (sub) + X-Correlation-Id
+   │       └─ Forwards to Spring Boot → returns 30-min RS256 auth_token + refresh_token
+   │
+   ├── 2. GET/POST /api/**                      (Authorization: Bearer <Spring RS256 auth_token>)
+   │       └─ Gateway validates Spring JWT in RAM (cached /.well-known/jwks.json)
+   │       └─ Enforces Redis rate limit (20 req/s, burst 40) + Resilience4j Circuit Breaker (8s)
+   │       └─ Injects X-Gateway-Secret + X-User-Id + X-Correlation-Id → forwards to Spring Boot
+   │
+   └── 3. POST /api/spend-insights/auth/refresh (Refresh token rotation)
+           └─ Bypasses expired access-token check (permitAll)
+           └─ Enforces strict Redis rate limit (2 req/s, burst 5) → forwards to Spring Boot
+```
+
+### Key Security & Operational Features
+- **Local In-RAM JWKS Validation (`SecurityConfig.java`):** Zero per-request network calls to Keycloak or Spring Boot—public keys are cached in memory (~0.5 ms verification).
+- **Zero-Trust Header Enforcement (`CorrelationAndGatewaySecretFilter.java`):** Strips any external `X-Gateway-Secret` or `X-User-Id` sent by clients, injects the trusted gateway secret, verified `X-User-Id` (JWT `sub`), and `X-Correlation-Id` (UUID), and logs `[corrId] METHOD /path (user=...) -> STATUS (ms)`.
+- **Redis Distributed Rate Limiting:** Separate buckets for general APIs (`20 req/s`, burst `40`) and token refresh (`2 req/s`, burst `5`).
+- **Circuit Breaker & Clean Fallback (`FallbackController.java`):** Resilience4j `springBootCB` (`8s` timeout) returns a structured JSON fallback at `/fallback/spring` if Spring Boot is down or unresponsive.
+- **Global CORS + Deduplication:** Allows `https://app.react.local.com` and `http://localhost:5173` with `DedupeResponseHeader` (`RETAIN_UNIQUE`) so downstream CORS headers never break browser preflights.
+
+---
 
 ## Folder Structure
 
 ```text
 api-gateway/
-├── .env.example                          # Copy to .env and configure local values
-├── .gitattributes                        # Enforces LF line endings across Windows & WSL2
-├── .gitignore
-├── Dockerfile                            # Multi-stage Maven + Eclipse Temurin 21 JRE Alpine
-├── docker-compose.yml                    # api-gateway (:8090) + internal redis (:6379)
-├── pom.xml
+├── .env.example                                  # Copy to .env before running (never commit .env)
+├── .gitignore                                    # Ignores .env, target/, test-ui/
+├── Dockerfile                                    # Multi-stage Maven (Java 21) → lightweight JRE 21 Alpine
+├── docker-compose.yml                            # api-gateway (:8090) + redis:7-alpine (:6379)
+├── pom.xml                                       # Spring Boot 3.4.3 + Spring Cloud 2024.0.0
 ├── README.md
 └── src/main/
     ├── java/com/company/gateway/
     │   ├── ApiGatewayApplication.java
     │   ├── config/
-    │   │   ├── GatewaySecurityProperties.java
-    │   │   └── SecurityConfig.java
+    │   │   ├── GatewaySecurityProperties.java    # Binds gateway.security.* from .env
+    │   │   └── SecurityConfig.java               # Dual RS256 JWKS validator + CORS + route rules
+    │   ├── controller/
+    │   │   └── FallbackController.java           # Resilience4j /fallback/spring JSON response
     │   └── filter/
-    │       ├── CorrelationAndGatewaySecretFilter.java
-    │       └── FallbackController.java
+    │       └── CorrelationAndGatewaySecretFilter.java  # Strips/injects headers + latency logging
     └── resources/
-        ├── application.yml               # Base routes, Redis rate limits, circuit breakers
-        └── application-dev.yml           # Dev-only ngrok-skip-browser-warning header
+        ├── application.yml                       # Routes, Redis rate limits, JWKS, CircuitBreaker
+        └── application-dev.yml                   # Optional dev profile (adds ngrok-skip-browser-warning)
 ```
 
-## Quick Start (Windows PowerShell & Ubuntu WSL2)
+---
 
-**Prerequisites:** Docker Desktop running.
+## Prerequisites
 
-### 1. Clone & Create `.env`
+- **Docker Desktop** installed and running.
+- **No local Java or Maven installation required** — the multi-stage `Dockerfile` compiles the JAR inside Docker.
+
+---
+
+## Step-by-Step Setup
+
+### Step 1: Clone the Repo & Create `.env`
 
 **Ubuntu (WSL2) / macOS / Linux:**
 ```bash
-git clone <repo-url> api-gateway
+git clone https://github.com/Aditya-883/Api-gateway-setup.git api-gateway
 cd api-gateway
 cp .env.example .env
 ```
 
 **Windows (PowerShell):**
 ```powershell
-git clone <repo-url> api-gateway
+git clone https://github.com/Aditya-883/Api-gateway-setup.git api-gateway
 cd api-gateway
 Copy-Item .env.example .env
 ```
 
-### 2. Update `.env` for Your Environment
-Edit `.env` if Spring Boot or Liferay is running on another machine's LAN IP or domain (see the table below), then start the stack:
+### Step 2: Configure `.env`
+
+Open `.env` and set the values for your environment (especially `SPRING_BOOT_BASE_URL`, `SPRING_JWT_JWKS_URI`, and `GATEWAY_SHARED_SECRET`):
+
+```env
+# Spring Boot backend URL (use host.docker.internal:8081 when Spring Boot runs on your host machine)
+SPRING_BOOT_BASE_URL=http://host.docker.internal:8081
+
+# Keycloak RS256 validation (used on POST /api/spend-insights/auth/token)
+KEYCLOAK_JWK_SET_URI=http://192.168.1.12:8080/keycloak/realms/app-realm/protocol/openid-connect/certs
+KEYCLOAK_EXPECTED_ISSUER=https://app.react.local.com/keycloak/realms/app-realm
+KEYCLOAK_ALLOWED_CLIENTS=react-app-1
+KEYCLOAK_EXPECTED_AUDIENCE=
+
+# Spring Boot JWT validation (used on all other /api/** routes)
+SPRING_AUTH_TOKEN_PATH=/api/spend-insights/auth/token
+SPRING_AUTH_REFRESH_PATH=/api/spend-insights/auth/refresh
+SPRING_JWT_MODE=JWKS
+SPRING_JWT_JWKS_URI=http://host.docker.internal:8081/.well-known/jwks.json
+SPRING_JWT_SECRET=
+
+# Shared zero-trust secret — must match Spring Boot's expected X-Gateway-Secret value
+GATEWAY_SHARED_SECRET=local-test-secret-123456
+
+# Redis (internal Docker service)
+REDIS_HOST=redis
+REDIS_PORT=6379
+```
+
+> **Testing against an ngrok Spring Boot URL?** Set `SPRING_PROFILES_ACTIVE=dev` in `.env` or `docker-compose.yml` to automatically attach the `ngrok-skip-browser-warning: true` header.
+
+### Step 3: Build & Start Containers
 
 ```bash
 docker compose up -d --build
-```
 
-### 3. Verify Health
-```bash
+# Wait ~5 seconds, then verify both containers are running/healthy
 docker compose ps
-curl -i http://localhost:8090/actuator/health
 ```
-Expected response: `HTTP/1.1 200 OK` with `{"status":"UP"}`.
 
-> **Tip:** Changing any value in `.env` does **not** require rebuilding the image—just run `docker compose up -d`.
+### Step 4: Verify Health & Security Guards
 
-## Environment Variables (`.env`)
+**Ubuntu (WSL2) / macOS / Linux:**
+```bash
+# 1. Health check (expect: HTTP/1.1 200 OK and {"status":"UP"})
+curl -i http://localhost:8090/actuator/health
 
-| Variable | Example / Default | Purpose |
-| :--- | :--- | :--- |
-| `SPRING_PROFILES_ACTIVE` | `dev` (use `prod` in production) | `dev` adds `ngrok-skip-browser-warning: true`; `prod` omits it |
-| `KEYCLOAK_JWK_SET_URI` | `http://192.168.1.12:8080/keycloak/realms/app-realm/protocol/openid-connect/certs` | Direct URL used by the gateway to fetch & cache Keycloak public keys |
-| `KEYCLOAK_EXPECTED_ISSUER` | `https://app.react.local.com/keycloak/realms/app-realm` | Must match the exact `"iss"` claim inside Keycloak JWTs |
-| `KEYCLOAK_ALLOWED_CLIENTS` | `react-app-1` | Comma-separated allowlist for the JWT `azp` claim |
-| `KEYCLOAK_EXPECTED_AUDIENCE` | *(empty = skipped)* | Optional `aud` claim check (e.g., `api-gateway` once mapper is added) |
-| `LIFERAY_BASE_URL` | `http://192.168.1.8:8080` | Liferay server base URL (LAN IP or domain) |
-| `SPRING_BOOT_BASE_URL` | `http://host.docker.internal:8081` | Spring Boot base URL (`host.docker.internal` on same PC, or LAN IP/domain) |
-| `SPRING_AUTH_TOKEN_PATH` | `/api/spend-insights/auth/token` | Endpoint where Keycloak JWT is exchanged for Spring `auth_token` |
-| `SPRING_AUTH_REFRESH_PATH` | `/api/spend-insights/auth/refresh` | Endpoint where expired `auth_token` is refreshed via `refresh_token` |
-| `SPRING_JWT_MODE` | `JWKS` (or `HS256`) | Selects how the gateway validates Spring Boot's 30-min `auth_token` |
-| `SPRING_JWT_JWKS_URI` | `http://host.docker.internal:8081/.well-known/jwks.json` | Spring Boot `RS256` JWKS URL when `SPRING_JWT_MODE=JWKS` |
-| `SPRING_JWT_SECRET` | *(empty when using `JWKS`)* | Shared secret (32+ bytes) when `SPRING_JWT_MODE=HS256` |
-| `GATEWAY_SHARED_SECRET` | `local-test-secret-123456` | Sent upstream in `X-Gateway-Secret` (replace with strong random secret in prod) |
+# 2. Unauthenticated Spring Boot call blocked (expect: 401)
+curl -s -o /dev/null -w "/api/spend-insights/vehicles -> %{http_code}\n" \
+  http://localhost:8090/api/spend-insights/vehicles
 
-## Route & Security Matrix
+# 3. Legacy Liferay /o/ path rejected (expect: 401)
+curl -s -o /dev/null -w "/o/c/clients -> %{http_code}\n" \
+  http://localhost:8090/o/c/clients
 
-| Path Pattern | Auth Validator | Rate Limit | Upstream |
+# 4. CORS preflight check (expect: 200 with Access-Control-Allow-Origin)
+curl -i -X OPTIONS http://localhost:8090/api/spend-insights/vehicles \
+  -H "Origin: https://app.react.local.com" \
+  -H "Access-Control-Request-Method: GET"
+```
+
+**Windows (PowerShell):**
+```powershell
+Invoke-RestMethod http://localhost:8090/actuator/health
+# Expect: status : UP
+```
+
+---
+
+## Environment Variables Reference
+
+| Variable | Default / Example | Required | Purpose |
 | :--- | :--- | :--- | :--- |
-| `/o/c/**`, `/o/headless-delivery/**` | Keycloak JWKS (`RS256`) | 20/s (burst 40) | `LIFERAY_BASE_URL` |
-| `${SPRING_AUTH_TOKEN_PATH}` | Keycloak JWKS (`RS256`) | 20/s (burst 40) | `SPRING_BOOT_BASE_URL` |
-| `${SPRING_AUTH_REFRESH_PATH}` | Bypassed (verified by Spring) | 2/s (burst 5) | `SPRING_BOOT_BASE_URL` |
-| `/api/**` (all other Spring APIs) | Spring Boot JWKS (`RS256`) or `HS256` | 20/s (burst 40) | `SPRING_BOOT_BASE_URL` |
-| `/actuator/health`, `/actuator/info` | Public | — | Gateway |
-| Everything else (`/o/api`, `/swagger-ui/**`, etc.) | **Denied** | — | Blocked |
+| `SPRING_BOOT_BASE_URL` | `http://host.docker.internal:8081` | Yes | Upstream Spring Boot base URL |
+| `KEYCLOAK_JWK_SET_URI` | `http://192.168.1.12:8080/.../certs` | Yes | Direct LAN/internal JWKS URL for Keycloak `RS256` keys |
+| `KEYCLOAK_EXPECTED_ISSUER` | `https://app.react.local.com/keycloak/realms/app-realm` | Yes | Must match the `iss` claim in Keycloak access tokens verbatim |
+| `KEYCLOAK_ALLOWED_CLIENTS` | `react-app-1` | Yes | Comma-separated allowed `azp` client IDs |
+| `KEYCLOAK_EXPECTED_AUDIENCE` | *(optional / blank)* | No | Optional `aud` claim check |
+| `SPRING_AUTH_TOKEN_PATH` | `/api/spend-insights/auth/token` | Yes | Endpoint that accepts a Keycloak JWT to mint a Spring `auth_token` |
+| `SPRING_AUTH_REFRESH_PATH` | `/api/spend-insights/auth/refresh` | Yes | Refresh endpoint (`permitAll`, rate-limited at `2/s`, burst `5`) |
+| `SPRING_JWT_MODE` | `JWKS` (`JWKS` or `HS256`) | Yes | Validation mode for Spring Boot's `auth_token` |
+| `SPRING_JWT_JWKS_URI` | `http://host.docker.internal:8081/.well-known/jwks.json` | If `JWKS` | Spring Boot public JWKS endpoint |
+| `SPRING_JWT_SECRET` | *(blank in JWKS mode)* | If `HS256` | Shared HMAC secret (fallback only) |
+| `GATEWAY_SHARED_SECRET` | `local-test-secret-123456` | Yes | Secret injected as `X-Gateway-Secret` on every proxied request |
+
+---
 
 ## Team Integration Guide
 
-- **React Team:** Set `VITE_API_GATEWAY_URL=http://localhost:8090` (locally). Call Liferay paths (`/o/c/clients/`) with the Keycloak `access_token` and Spring Boot paths (`/api/spend-insights/vehicles`) with Spring Boot's 30-min `auth_token`. Add an Axios response interceptor to catch `401`, call `POST /api/spend-insights/auth/refresh`, and retry the failed request.
-- **Spring Boot Team:** Your `/api/**` paths are forwarded unchanged with `Authorization: Bearer <token>`, `X-Correlation-Id`, `X-Gateway-Secret`, and `X-User-Id` (the verified JWT `sub`, stripped from external callers). Use `X-User-Id` as the `sub` claim when minting `auth_token` so Redis rate limits stay isolated per user, expose `/.well-known/jwks.json` for `RS256` validation, and set `server.forward-headers-strategy=framework`.
-- **Liferay Team:** Only `/o/c/**` and `/o/headless-delivery/**` are exposed through the gateway. The validated Keycloak JWT is forwarded in `Authorization: Bearer <token>` along with `X-Correlation-Id`, `X-Gateway-Secret`, and `X-User-Id`.
+### React Frontend Team
+1. Set `VITE_API_GATEWAY_URL=http://localhost:8090` in your frontend `.env`.
+2. **Step A (Exchange Token):** After Keycloak login, call `POST http://localhost:8090/api/spend-insights/auth/token` with `Authorization: Bearer <keycloak_access_token>`.
+3. **Step B (Call Business APIs):** Send the returned Spring Boot `auth_token` as `Authorization: Bearer <auth_token>` on all `/api/**` requests.
+4. **Step C (Refresh):** When `auth_token` expires (30 min), call `POST http://localhost:8090/api/spend-insights/auth/refresh` to rotate it.
+5. **No Gateway Changes Needed for New Endpoints:** Any new Spring Boot route under `/api/**` works automatically through the wildcard route.
 
-## Verification Tests (Ubuntu WSL2 / Bash)
+### Spring Boot Team
+1. **Enforce `X-Gateway-Secret`:** Reject any request where `X-Gateway-Secret` is missing or does not match `GATEWAY_SHARED_SECRET` with `403 Forbidden` (blocks direct calls bypassing the gateway).
+2. **Use `X-User-Id` for User Identity:** The gateway strips any client-supplied `X-User-Id` and injects the verified JWT `sub` claim. Read `X-User-Id` on `POST /api/spend-insights/auth/token` and embed it as `sub` in your issued `auth_token`.
+3. **Expose JWKS:** Serve your `RS256` public key at `GET /.well-known/jwks.json` (unauthenticated or accessible to the gateway container).
+4. **Correlate Logs:** Log the incoming `X-Correlation-Id` header so requests can be traced end-to-end across Gateway and Spring Boot.
 
-```bash
-# 1. Health check (expect 200 {"status":"UP"})
-curl -i http://localhost:8090/actuator/health
+### Keycloak Team
+- Tokens issued to `react-app-1` must be signed with `RS256` and carry `iss: "https://app.react.local.com/keycloak/realms/app-realm"` and `azp: "react-app-1"` (matching `.env`).
 
-# 2. Unauthenticated requests blocked (expect 401)
-curl -s -o /dev/null -w "Liferay: %{http_code}\n" http://localhost:8090/o/c/clients/
-curl -s -o /dev/null -w "Spring:  %{http_code}\n" http://localhost:8090/api/spend-insights/vehicles
-curl -s -o /dev/null -w "Blocked: %{http_code}\n" http://localhost:8090/o/api
-
-# 3. CORS preflight (expect 200 + Access-Control-Allow-Origin)
-curl -sI -X OPTIONS http://localhost:8090/o/c/clients/ \
-  -H "Origin: https://app.react.local.com" \
-  -H "Access-Control-Request-Method: GET" \
-  -H "Access-Control-Request-Headers: Authorization"
-
-# 4. Redis rate limit on refresh (expect 429 on requests 6-8)
-for i in {1..8}; do
-  curl -s -o /dev/null -w "Req $i -> %{http_code}\n" \
-    -X POST http://localhost:8090/api/spend-insights/auth/refresh &
-done
-wait
-
-# 5. Live Keycloak JWT -> Liferay pass-through (replace with real token)
-curl -i http://localhost:8090/o/c/clients/ \
-  -H "Authorization: Bearer <KEYCLOAK_ACCESS_TOKEN>"
-```
+---
 
 ## Troubleshooting
 
-- **`401` with a real Keycloak token:** Decode the token at [jwt.io](https://www.google.com/search?q=https%3A%2F%2Fjwt.io) and check that `"iss"` matches `KEYCLOAK_EXPECTED_ISSUER` in `.env` and `"azp"` is listed in `KEYCLOAK_ALLOWED_CLIENTS`. Update `.env` and run `docker compose up -d`.
-- **HTML returned instead of JSON from Spring Boot:** Confirm `SPRING_PROFILES_ACTIVE=dev` is set in `.env` while Spring Boot is behind `ngrok-free.dev`.
-- **Docker build DNS timeout on WSL2:** Restart Docker Desktop and re-run `docker compose up -d --build`.
+| Symptom | Cause | Fix |
+| :--- | :--- | :--- |
+| `401 Unauthorized` on `/auth/token` with a valid Keycloak JWT | `iss` or `azp` claim does not match `.env` | Decode the JWT at `jwt.io` and ensure `KEYCLOAK_EXPECTED_ISSUER` and `KEYCLOAK_ALLOWED_CLIENTS` match verbatim |
+| `401 Unauthorized` on `/api/**` with a valid Spring `auth_token` | `SPRING_JWT_JWKS_URI` unreachable from Docker or wrong `SPRING_JWT_MODE` | Confirm `SPRING_JWT_MODE=JWKS` and test `docker exec api-gateway curl -s http://host.docker.internal:8081/.well-known/jwks.json` |
+| `503 Service Unavailable` (`/fallback/spring`) | Spring Boot is down, slow (>8s), or bound only to `127.0.0.1` | Verify Spring Boot is running on `:8081` and listening on `0.0.0.0` (accessible via `host.docker.internal:8081`) |
+| `429 Too Many Requests` | Redis rate limit triggered (`2/s` on refresh, `20/s` on `/api/**`) | Expected protection; check `X-RateLimit-Remaining` header or wait 1 second |
+| `docker compose up --build` fails with DNS timeout | Transient WSL2 Docker DNS blip | Re-run `docker compose up -d --build` |
+| Check live gateway request logs | Need to inspect status, latency, or `X-Correlation-Id` | Run `docker logs -f api-gateway` |
